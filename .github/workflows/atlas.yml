@@ -9,6 +9,7 @@ on:
 run-name: Atlas ${{ github.run_number }}
 permissions:
   contents: read
+  actions: read
 jobs:
   atlas:
     name: ${{ matrix.row.symbol }}
@@ -27,6 +28,14 @@ jobs:
         run: python job.py --smoke
       - if: matrix.row.symbol != 'SMOKE'
         run: python -m pip install -r requirements.txt
+      - if: matrix.row.source_run
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.row.source_run }}
+          pattern: ${{ format('{0}*', matrix.row.symbol) }}
+          merge-multiple: true
+          path: base_out
       - if: matrix.row.symbol != 'SMOKE'
         env:
           ROW: ${{ toJSON(matrix.row) }}
@@ -35,6 +44,8 @@ jobs:
           import json, os, subprocess, sys
           row = json.loads(os.environ["ROW"])
           cmd = [sys.executable, "job.py", "--symbol", row["symbol"], "--output", "out"]
+          if row.get("source_run"):
+              cmd.extend(["--repair-base","base_out"])
           for flag in ("core", "delisted"):
               if row.get(flag):
                   cmd.append("--" + flag)
@@ -46,6 +57,7 @@ jobs:
         id: pack
         env:
           SYMBOL: ${{ matrix.row.symbol }}
+          REPAIR_RUN: ${{ matrix.row.source_run }}
         shell: python
         run: |
           from pathlib import Path
@@ -70,6 +82,8 @@ jobs:
                   for file in group:
                       file.rename(dest / file.name)
                   suffix = f"--part{i:02}of{len(groups):02}" if len(groups)>1 else ""
+                  if os.environ.get("REPAIR_RUN"):
+                      suffix = "--fundfix1"
                   print(f"name{i}={os.environ['SYMBOL']}{suffix}",file=out)
       - if: steps.pack.outputs.name1 != ''
         uses: actions/upload-artifact@v4

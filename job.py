@@ -62,6 +62,63 @@ def consecutive(series, n):
     return series.notna().rolling(n).sum().eq(n)
 
 
+def settlement_index(funding):
+    payments = funding.funding_rate.dropna().sort_index()
+    ticks = epoch_ms(payments.index)
+    if not len(ticks):
+        return ticks, np.array([0.]), ticks, ticks
+    amounts = payments.to_numpy(dtype="float64")
+    cadence = funding.funding_interval_hours.reindex(payments.index).to_numpy(float)*3600000
+    if (not np.isfinite(amounts).all() or not np.isfinite(cadence).all()
+            or np.any(cadence<=0) or np.any(cadence%MINUTE_MS!=0)):
+        raise ValueError("invalid settlement rate or reported interval")
+    cadence = cadence.astype("int64")
+    nominal = (ticks+MINUTE_MS//2)//MINUTE_MS*MINUTE_MS
+    uncertain = []
+    for i in range(1,len(ticks)):
+        step = cadence[i]
+        distance = nominal[i]-nominal[i-1]
+        if distance==step:
+            continue
+        if distance==0:
+            # Two observations in a single nominal slot do not establish two payments.
+            uncertain.append((ticks[i-1],ticks[i]))
+        elif cadence[i-1]==step and distance%step==0:
+            # The missing rate is unknown, as is its exact event millisecond.
+            # Preserve the full interval whose nearest minute is this schedule slot.
+            for slot in range(nominal[i-1]+step,nominal[i],step):
+                uncertain.append((slot-MINUTE_MS//2,slot+MINUTE_MS//2-1))
+        else:
+            # Endpoints cannot identify the intermediate cadence or its event times.
+            if ticks[i]-ticks[i-1]>1:
+                uncertain.append((ticks[i-1]+1,ticks[i]-1))
+    merged=[]
+    for start,end in sorted(uncertain):
+        if merged and start<=merged[-1][1]+1:
+            merged[-1]=(merged[-1][0],max(merged[-1][1],end))
+        else:
+            merged.append((start,end))
+    left = np.array([x for x,_ in merged],dtype=np.int64)
+    right = np.array([y for _,y in merged],dtype=np.int64)
+    return ticks,np.r_[0.,np.cumsum(amounts)],left,right
+
+
+def funding_window_sums(entry_ms, exit_ms, funding, prepared=None):
+    """Observed signed cost in (entry,exit]; unknown interior events mask their candidates."""
+    ticks,cumulative,left,right = settlement_index(funding) if prepared is None else prepared
+    entry_ms=np.asarray(entry_ms,dtype=np.int64)
+    exit_ms=np.asarray(exit_ms,dtype=np.int64)
+    if not len(ticks):
+        return np.full(len(entry_ms),np.nan), np.ones(len(entry_ms),dtype=bool)
+    first = np.searchsorted(ticks,entry_ms,side="right")
+    last = np.searchsorted(ticks,exit_ms,side="right")
+    past = exit_ms>ticks[-1]
+    known=(entry_ms>=ticks[0]) & ~past
+    known &= (np.searchsorted(left,exit_ms,side="right")
+              ==np.searchsorted(right,entry_ms,side="right"))
+    return np.where(known,10000*(cumulative[last]-cumulative[first]),np.nan),past
+
+
 def atlas_targets(bars, funding):
     """Positive funding is a long's payment. Exit is the exclusive bar boundary."""
     times = epoch_ms(bars.index)
@@ -69,18 +126,7 @@ def atlas_targets(bars, funding):
     entry_ms = times + MINUTE_MS
     complete = bars[["open", "high", "low", "close"]].notna().all(axis=1)
     output, outside = {}, {}
-    payments = funding.funding_rate.dropna().sort_index()
-    settlements = epoch_ms(payments.index)
-    cumulative = np.r_[0., np.cumsum(payments.to_numpy(dtype="float64"))]
-    first = np.searchsorted(settlements, entry_ms, side="right")
-    # Adjacent settlement timestamps occasionally differ by milliseconds.
-    # Gaps greater than one reported interval leave the unpaid span unknown.
-    gaps = np.zeros(len(payments), dtype=bool)
-    if len(payments) > 1:
-        intervals = funding.funding_interval_hours.reindex(payments.index).to_numpy(float)
-        gaps[1:] = np.diff(settlements) > intervals[1:] * 3600000 + MINUTE_MS
-    gap_start = settlements[:-1][gaps[1:]]
-    gap_end = settlements[1:][gaps[1:]]
+    prepared = settlement_index(funding)
     for h in HORIZONS:
         exit_ms = entry_ms + h * MINUTE_MS
         valid = (complete.rolling(h).sum().shift(-h).eq(h)
@@ -90,16 +136,9 @@ def atlas_targets(bars, funding):
         low = bars.low.rolling(h).min().shift(-h)
         for label, series in (("ret", exit_close), ("mfe", high), ("mae", low)):
             output[f"fwd_{label}_{h}_bp"] = (10000 * np.log(ratio(series, entry))).where(valid)
-        last = np.searchsorted(settlements, exit_ms, side="right")
-        known = ((entry_ms >= settlements[0]) & (exit_ms <= settlements[-1])
-                 if len(settlements) else np.zeros(len(times), dtype=bool))
-        if len(gap_start):
-            known &= (np.searchsorted(gap_start, exit_ms, side="left")
-                      == np.searchsorted(gap_end, entry_ms, side="right"))
-        output[f"fwd_funding_{h}_bp"] = pd.Series(
-            (cumulative[last] - cumulative[first]) * 10000, index=bars.index
-        ).where(valid & known)
-        outside[h] = valid & (exit_ms > settlements[-1] if len(settlements) else True)
+        amount,past = funding_window_sums(entry_ms,exit_ms,funding,prepared)
+        output[f"fwd_funding_{h}_bp"] = pd.Series(amount,index=bars.index).where(valid)
+        outside[h] = valid & past
     return pd.DataFrame(output), outside
 
 
@@ -1236,6 +1275,75 @@ def raw_output(parts, dataset, dest):
                 writer.write_batch(batch)
 
 
+def funding_completeness(timestamps, hours, first, last, reject_interior=False):
+    observed = {}
+    duplicate_count = 0
+    for when, duration in zip(timestamps, hours, strict=True):
+        # Funding archives record small timing offsets around the settlement
+        # minute. Normalization is confined to coverage accounting.
+        slot = (int(when) + 30000) // 60000 * 60000
+        interval = int(float(duration) * 3600000)
+        if interval <= 0 or interval % 60000:
+            raise ValueError(f"Invalid funding duration at {when}: {duration}")
+        if slot in observed:
+            duplicate_count += 1
+            if reject_interior:
+                raise ValueError(f"NEEDS_FULL_RECOMPUTE duplicate funding slot at {iso_ms(slot)}")
+            if observed[slot] != interval:
+                raise ValueError(f"Conflicting funding intervals at nominal slot {iso_ms(slot)}")
+        observed[slot] = interval
+    if duplicate_count:
+        print(f"Funding completeness found {duplicate_count} duplicate nominal observations",flush=True)
+    if not observed:
+        return {}
+    ordered = sorted(observed)
+    first_slot = ordered[0]
+    bound = epoch(last + dt.timedelta(days=1))
+    expected = dict(observed)
+    prev = epoch(utc_date(first_slot)) - 1
+    unknown_days = set()
+    for slot in ordered:
+        # The interval attached to this settlement describes the period ending
+        # here. This lets a change in cadence take effect at the observed event.
+        duration = observed[slot]
+        if prev in observed and slot-prev != duration:
+            if reject_interior:
+                raise ValueError(f"NEEDS_FULL_RECOMPUTE funding spacing {iso_ms(prev)} to {iso_ms(slot)}; "
+                                 f"elapsed_minutes={(slot-prev)//60000}, ending_interval_minutes={duration//60000}")
+            uncertain = (slot-prev) % duration != 0 or duration != observed[prev]
+        else:
+            uncertain = False
+        if uncertain:
+            unknown_days.update(each_day(utc_date(prev+1),utc_date(slot-1)))
+        else:
+            for absent in range(slot-duration, prev, -duration):
+                expected[absent] = duration
+        prev = slot
+    final_slot = ordered[-1]
+    for absent in range(final_slot+observed[final_slot],bound,observed[final_slot]):
+        expected[absent] = observed[final_slot]
+    per_day = {}
+    for slot, interval in sorted(expected.items()):
+        day = utc_date(slot)
+        if day < first or day > last:
+            continue
+        counts = per_day.setdefault(day,[0,0,0,"",""])
+        counts[1] += 1
+        if slot in observed:
+            counts[0] += 1
+        else:
+            counts[2] += interval // 60000
+            stamp = iso_ms(slot)
+            if not counts[3]:
+                counts[3] = stamp
+            counts[4] = stamp
+    for day in unknown_days:
+        if first <= day <= last:
+            count = per_day.get(day,[0])[0]
+            per_day[day] = [count,"","","",""]
+    return per_day
+
+
 def make_gaps(symbol, dataset, parts, first, last, writer):
     # Keep only overlapping source metadata in the month cursor. Read the
     # timestamp column without materializing price and volume history.
@@ -1246,28 +1354,33 @@ def make_gaps(symbol, dataset, parts, first, last, writer):
             continue
         for day in each_day(utc_date(rec["low"]), utc_date(rec["high"])):
             indexed.setdefault(day.strftime("%Y-%m"), {})[rec["key"]] = rec
+    if dataset == "fundingRate":
+        times, hours = [], []
+        for rec in parts:
+            tab = pq.read_table(rec["part"],columns=["time_ms","funding_interval_hours"])
+            times.extend(tab["time_ms"].to_pylist())
+            hours.extend(tab["funding_interval_hours"].to_pylist())
+        calendar_rows = funding_completeness(times,hours,first,last)
+        for day in each_day(first,last):
+            month = day.strftime("%Y-%m")
+            source = binance_key(symbol,dataset,month) if month < "2025-11" else ""
+            writer.writerow([symbol,dataset,day,*calendar_rows.get(day,[0,"","","",""]),source])
+        return
     active_month = None
     timestamps = np.empty(0, dtype=np.int64)
-    intervals = np.empty(0)
-    last_interval = None
-    last_settlement = None
     for day in each_day(first, last):
         month = day.strftime("%Y-%m")
         if month != active_month:
             active_month = month
             group = indexed.get(month, {})
-            utc_blocks, interval_blocks = [], []
+            utc_blocks = []
             bounds = []
             for rec in group.values():
-                fields = ["time_ms", "funding_interval_hours"] if dataset == "fundingRate" else ["time_ms"]
-                tab = pq.read_table(rec["part"], columns=fields)
+                tab = pq.read_table(rec["part"], columns=["time_ms"])
                 utc_blocks.append(tab["time_ms"].to_numpy())
-                if dataset == "fundingRate":
-                    interval_blocks.append(np.asarray(tab["funding_interval_hours"].to_pylist(), dtype=float))
                 bounds.append((utc_date(rec["low"]), utc_date(rec["high"]), rec["key"]))
             raw_times = np.concatenate(utc_blocks) if utc_blocks else np.empty(0, dtype=np.int64)
-            timestamps, unique = np.unique(raw_times, return_index=True)
-            intervals = np.concatenate(interval_blocks)[unique] if interval_blocks else np.empty(0)
+            timestamps = np.unique(raw_times)
         start = epoch(day)
         end = start + 86400000
         a, b = np.searchsorted(timestamps, [start, end])
@@ -1279,38 +1392,10 @@ def make_gaps(symbol, dataset, parts, first, last, writer):
                 source = monthly_key
             elif dataset != "fundingRate":
                 source = binance_key(symbol, dataset, day.isoformat())
-        if dataset == "fundingRate":
-            # Anchor pre-first gaps to the first actual interval on this day.
-            if seen.size and last_interval is None:
-                last_interval = int(intervals[a] * 3600000)
-                last_settlement = int(seen[0])
-            if last_interval is None:
-                writer.writerow([symbol,dataset,day,seen.size,"","","","",source])
-                continue
-            expected = []
-            missing_duration = 0
-            anchor = last_settlement
-            interval = last_interval
-            for tick, observed_interval in list(zip(seen, intervals[a:b])) + [(end, None)]:
-                if interval <= 0:
-                    raise ValueError("Nonpositive settlement interval")
-                next_due = start + ((anchor - start) % interval)
-                for due in range(next_due, int(tick), interval):
-                    if due > anchor or (anchor == last_settlement and not expected):
-                        if not expected or due > expected[-1]:
-                            expected.append(due)
-                            missing_duration += interval // 60000
-                if observed_interval is not None:
-                    expected.append(int(tick))
-                    anchor, interval = int(tick), int(observed_interval * 3600000)
-            if seen.size:
-                last_settlement, last_interval = anchor, interval
-            missing = np.setdiff1d(expected, seen, assume_unique=False)
-        else:
-            step = 300000 if dataset == "metrics" else 60000
-            expected = np.arange(start, end, step)
-            missing = np.setdiff1d(expected, seen, assume_unique=True)
-            missing_duration = len(missing) * (step // 60000)
+        step = 300000 if dataset == "metrics" else 60000
+        expected = np.arange(start, end, step)
+        missing = np.setdiff1d(expected, seen, assume_unique=True)
+        missing_duration = len(missing) * (step // 60000)
         writer.writerow([symbol, dataset, day, len(seen), len(expected), missing_duration,
                          iso_ms(missing[0]) if len(missing) else "", iso_ms(missing[-1]) if len(missing) else "",source])
 
@@ -1440,6 +1525,87 @@ def atlas_worker(args):
         print(f"{symbol} SAFE rows dropped={dropped} outputs={len(files)}", flush=True)
 
 
+def repair_funding_gaps(args):
+    start = dt.datetime.now(dt.timezone.utc).isoformat()
+    symbol = args.symbol
+    if not symbol or not symbol.isalnum() or not symbol.endswith("USDT"):
+        raise ValueError("Invalid USD-M symbol")
+    root = args.repair_base.resolve(strict=True)
+    dest = args.output.resolve()
+    if root == dest or dest.is_relative_to(root):
+        raise ValueError("Repair output overlaps its input")
+    dest.mkdir(parents=True,exist_ok=True)
+    if any(dest.iterdir()):
+        raise ValueError("Repair output must be empty")
+    def find_input(name,required=True):
+        if Path(name).name != name or name in (".",".."):
+            raise ValueError("Unsafe member name")
+        found = [path for path in root.rglob(name) if path.is_file()]
+        if not found and not required:
+            return None
+        if len(found) != 1 or not found[0].resolve().is_relative_to(root):
+            raise ValueError(f"Missing, duplicate or untrusted input {name}")
+        return found[0]
+    rname = f"receipt_{symbol}.json"
+    original = find_input(rname)
+    original_sha = file_sha(original)
+    if args.base_receipt_sha256 and original_sha != args.base_receipt_sha256.lower():
+        raise ValueError("Base receipt digest mismatch")
+    receipt = json.loads(original.read_text(encoding="utf-8"))
+    if receipt["symbol"] != symbol:
+        raise ValueError("Base receipt symbol mismatch")
+    gap_name, raw_name = f"gaps_{symbol}.csv", f"raw_{symbol}_funding.parquet"
+    known = {}
+    for entry in receipt["outputs"]:
+        name = entry["name"]
+        if name in known:
+            raise ValueError("Duplicate base receipt member")
+        path = find_input(name,required=name in (gap_name,raw_name))
+        if path is not None:
+            if path.stat().st_size != entry["bytes"] or file_sha(path) != entry["sha256"]:
+                raise ValueError(f"Base receipt validation failed for {name}")
+        known[name] = path
+    raw = pq.read_table(known[raw_name],columns=["calc_time","funding_interval_hours"])
+    ts = timestamp_ms(raw["calc_time"].to_pandas(),"fundingRate")
+    gap_rows = []
+    with known[gap_name].open(encoding="utf-8",newline="") as src:
+        reader = csv.DictReader(src)
+        fields = reader.fieldnames
+        for row in reader:
+            if row["symbol"] != symbol:
+                raise ValueError("Unexpected symbol in base gaps")
+            gap_rows.append(row)
+    funding_days = [dt.date.fromisoformat(r["date"]) for r in gap_rows if r["dataset"] == "fundingRate"]
+    if len(set(funding_days)) != len(funding_days) or not funding_days:
+        raise ValueError("Missing or repeated funding calendar day")
+    grid = funding_completeness(ts,raw["funding_interval_hours"].to_pylist(),min(funding_days),max(funding_days),
+                                reject_interior=True)
+    changed = 0
+    with (dest/gap_name).open("w",encoding="utf-8",newline="") as stream:
+        writer = csv.DictWriter(stream,fieldnames=fields)
+        writer.writeheader()
+        for row in gap_rows:
+            if row["dataset"] == "fundingRate":
+                day = dt.date.fromisoformat(row["date"])
+                values = grid.get(day,[0,"","","",""])
+                month = day.strftime("%Y-%m")
+                updates = dict(zip(("rows","expected","missing_minutes","first_missing_utc","last_missing_utc"),map(str,values),strict=True))
+                updates["source_key"] = binance_key(symbol,"fundingRate",month) if month < "2025-11" else ""
+                changed += any(row[key] != value for key,value in updates.items())
+                row.update(updates)
+            writer.writerow(row)
+    for entry in receipt["outputs"]:
+        if entry["name"] == gap_name:
+            entry.update(bytes=(dest/gap_name).stat().st_size,sha256=file_sha(dest/gap_name))
+    receipt.update(base_run_id=receipt["job_id"],base_commit_sha=receipt["code_commit_sha"],
+                   base_receipt_sha256=original_sha,corrected_outputs=[gap_name],
+                   job_id=os.getenv("GITHUB_RUN_ID","LOCAL"),account=os.getenv("GITHUB_REPOSITORY_OWNER","LOCAL"),
+                   code_commit_sha=os.getenv("GITHUB_SHA",""),runner=os.getenv("RUNNER_NAME","LOCAL"),
+                   start_utc=start,end_utc=dt.datetime.now(dt.timezone.utc).isoformat())
+    (dest/rname).write_text(json.dumps(receipt,ensure_ascii=False,indent=2),encoding="utf-8")
+    print(f"{symbol} funding-completeness repair {changed}/{len(funding_days)} rows updated; base={original_sha}",flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--smoke", action="store_true")
@@ -1450,8 +1616,12 @@ if __name__ == "__main__":
     parser.add_argument("--last")
     parser.add_argument("--output", type=Path, default=Path("out"))
     parser.add_argument("--local-root", type=Path)
+    parser.add_argument("--repair-base",type=Path)
+    parser.add_argument("--base-receipt-sha256")
     arguments = parser.parse_args()
     if arguments.smoke:
         smoke()
+    elif arguments.repair_base:
+        repair_funding_gaps(arguments)
     else:
         atlas_worker(arguments)
