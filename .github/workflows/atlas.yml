@@ -1,0 +1,51 @@
+name: Market atlas
+on:
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: JSON array of per-symbol assignments
+        required: true
+        default: '[{"symbol":"SMOKE"}]'
+run-name: Atlas ${{ github.run_number }}
+permissions:
+  contents: read
+jobs:
+  atlas:
+    name: ${{ matrix.row.symbol }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        row: ${{ fromJSON(inputs.batch) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - if: matrix.row.symbol == 'SMOKE'
+        run: python job.py --smoke
+      - if: matrix.row.symbol != 'SMOKE'
+        run: python -m pip install -r requirements.txt
+      - if: matrix.row.symbol != 'SMOKE'
+        env:
+          ROW: ${{ toJSON(matrix.row) }}
+        shell: python
+        run: |
+          import json, os, subprocess, sys
+          row = json.loads(os.environ["ROW"])
+          cmd = [sys.executable, "job.py", "--symbol", row["symbol"], "--output", "out"]
+          for flag in ("core", "delisted"):
+              if row.get(flag):
+                  cmd.append("--" + flag)
+          for key in ("first", "last"):
+              if row.get(key):
+                  cmd.extend(["--" + key, row[key]])
+          subprocess.run(cmd, check=True)
+      - if: matrix.row.symbol != 'SMOKE'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.row.symbol }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 1
