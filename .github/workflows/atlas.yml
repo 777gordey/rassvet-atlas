@@ -43,9 +43,159 @@ jobs:
                   cmd.extend(["--" + key, row[key]])
           subprocess.run(cmd, check=True)
       - if: matrix.row.symbol != 'SMOKE'
+        id: pack
+        env:
+          SYMBOL: ${{ matrix.row.symbol }}
+        shell: python
+        run: |
+          from pathlib import Path
+          import os
+          groups = [[]]
+          size = 0
+          for path in sorted(Path("out").iterdir(), key=lambda p: -p.stat().st_size):
+              length = path.stat().st_size
+              if not path.is_file() or length > 449000000:
+                  raise ValueError(f"Oversize file or directory {path}")
+              if size + length > 449000000:
+                  groups.append([])
+                  size = 0
+              groups[-1].append(path)
+              size += length
+          if not groups[0] or len(groups) > 16:
+              raise ValueError("Invalid group count")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              for i, group in enumerate(groups, 1):
+                  dest = Path("parts") / str(i)
+                  dest.mkdir(parents=True)
+                  for file in group:
+                      file.rename(dest / file.name)
+                  suffix = f"--part{i:02}of{len(groups):02}" if len(groups)>1 else ""
+                  print(f"name{i}={os.environ['SYMBOL']}{suffix}",file=out)
+      - if: steps.pack.outputs.name1 != ''
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.row.symbol }}
-          path: out/*
+          name: ${{ steps.pack.outputs.name1 }}
+          path: parts/1/*
           if-no-files-found: error
           retention-days: 1
+          compression-level: 0
+      - if: steps.pack.outputs.name2 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name2 }}
+          path: parts/2/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - if: steps.pack.outputs.name3 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name3 }}
+          path: parts/3/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - if: steps.pack.outputs.name4 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name4 }}
+          path: parts/4/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - if: steps.pack.outputs.name5 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name5 }}
+          path: parts/5/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - if: steps.pack.outputs.name6 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name6 }}
+          path: parts/6/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - if: steps.pack.outputs.name7 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name7 }}
+          path: parts/7/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - if: steps.pack.outputs.name8 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name8 }}
+          path: parts/8/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - if: steps.pack.outputs.name9 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name9 }}
+          path: parts/9/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - if: steps.pack.outputs.name10 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name10 }}
+          path: parts/10/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - if: steps.pack.outputs.name11 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name11 }}
+          path: parts/11/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - if: steps.pack.outputs.name12 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name12 }}
+          path: parts/12/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - if: steps.pack.outputs.name13 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name13 }}
+          path: parts/13/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - if: steps.pack.outputs.name14 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name14 }}
+          path: parts/14/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - if: steps.pack.outputs.name15 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name15 }}
+          path: parts/15/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - if: steps.pack.outputs.name16 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name16 }}
+          path: parts/16/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
